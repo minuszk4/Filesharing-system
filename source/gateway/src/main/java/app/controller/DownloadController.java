@@ -1,8 +1,8 @@
 package app.controller;
 
-import jakarta.annotation.PostConstruct;
+import app.service.NodeDiscoveryService;
 import model.TorrentFile;
-import org.springframework.beans.factory.annotation.Value;
+import model.Contact;
 import org.springframework.http.*;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -19,15 +19,11 @@ import java.util.concurrent.atomic.AtomicLong;
 @RequestMapping("download")
 public class DownloadController {
 
-    @Value("${nodes}")
-    private String nodesConfig;
-
-    private List<String> nodeUrls;
     private RestTemplate restTemplate = new RestTemplate();
+    private final NodeDiscoveryService nodeDiscoveryService;
 
-    @PostConstruct
-    public void init() {
-        this.nodeUrls = Arrays.asList(nodesConfig.split(","));
+    public DownloadController(NodeDiscoveryService nodeDiscoveryService) {
+        this.nodeDiscoveryService = nodeDiscoveryService;
     }
 
     /**
@@ -124,7 +120,10 @@ public class DownloadController {
 
     private String findNodeWithMetadata(String infoHash) {
         System.out.println("[Gateway] Searching for node with metadata...");
-        for (String nodeUrl : nodeUrls) {
+        List<String> metadataNodes = new ArrayList<>();
+
+        for (Contact contact : nodeDiscoveryService.listNodes()) {
+            String nodeUrl = "http://" + contact.getIp() + ":" + contact.getHttpPort();
             try {
                 ResponseEntity<TorrentFile> response = restTemplate.getForEntity(
                         nodeUrl + "/node/metadata?hash=" + infoHash,
@@ -132,13 +131,40 @@ public class DownloadController {
                 );
                 if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
                     System.out.println("[Gateway] Found metadata at: " + nodeUrl);
-                    return nodeUrl;
+                    metadataNodes.add(nodeUrl);
                 }
             } catch (Exception e) {
                 System.err.println("[Gateway] Node " + nodeUrl + " failed: " + e.getMessage());
             }
         }
-        return null;
+
+        if (metadataNodes.isEmpty()) {
+            return null;
+        }
+
+        // Prefer node that has first piece locally to avoid slow DHT piece lookup for big files.
+        for (String nodeUrl : metadataNodes) {
+            if (hasPiece(nodeUrl, infoHash, 0)) {
+                System.out.println("[Gateway] Selected node with local piece: " + nodeUrl);
+                return nodeUrl;
+            }
+        }
+
+        System.out.println("[Gateway] No node confirmed local piece; fallback to first metadata node");
+        return metadataNodes.get(0);
+    }
+
+    private boolean hasPiece(String nodeUrl, String infoHash, int pieceIndex) {
+        try {
+            ResponseEntity<Map> response = restTemplate.getForEntity(
+                    nodeUrl + "/node/has-piece?hash=" + infoHash + "&index=" + pieceIndex,
+                    Map.class
+            );
+            Object exists = response.getBody() != null ? response.getBody().get("exists") : null;
+            return Boolean.TRUE.equals(exists);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private TorrentFile getMetadataFromNode(String nodeUrl, String infoHash) {

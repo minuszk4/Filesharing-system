@@ -1,10 +1,22 @@
 package dht;
 
-import core.*;
-import java.util.*;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-public class RoutingTable {
+import core.Contact;
+import core.NodeID;
+
+public class RoutingTable implements Serializable {
+    private static final long serialVersionUID = 1L;
     public static final int ID_LENGTH_BITS = 160; // 160 bits
     private final NodeID localNodeId;
     private final List<KBucket> buckets;
@@ -14,15 +26,12 @@ public class RoutingTable {
         this.localNodeId = localNodeId;
         this.buckets = new ArrayList<>();
         this.allContacts = new ConcurrentHashMap<>();
-
-        // Khởi tạo với 1 bucket cho toàn bộ không gian
         buckets.add(new KBucket(0));
     }
 
-    // Thêm contact vào routing table
     public synchronized boolean addContact(Contact contact) {
         if (contact.getNodeId().equals(localNodeId)) {
-            return false; // Không thêm chính mình
+            return false;
         }
 
         int bucketIndex = getBucketIndex(contact.getNodeId());
@@ -32,39 +41,33 @@ public class RoutingTable {
 
         Contact existing = allContacts.get(contact.getNodeId());
         if (existing != null) {
-            // Chỉ update các thông tin hợp lệ
             if (contact.getHttpPort() != -1) existing.setHttpPort(contact.getHttpPort());
             existing.setLastSeen(System.currentTimeMillis());
         } else if (added) {
             allContacts.put(contact.getNodeId(), contact);
         } else if (bucketIndex == buckets.size() - 1) {
-            // Bucket cuối cùng đầy, cần split
             splitBucket(bucketIndex);
-            return addContact(contact); // Thử lại sau khi split
+            return addContact(contact);
         }
 
         return added;
     }
 
-
-    // Tách bucket thành 2 bucket nhỏ hơn
     private synchronized void splitBucket(int index) {
         if (index != buckets.size() - 1) {
-            return; // Chỉ split bucket cuối
+            return;
         }
 
         KBucket oldBucket = buckets.get(index);
         int newDepth = oldBucket.getDepth() + 1;
 
         if (newDepth > ID_LENGTH_BITS) {
-            return; // Không thể split thêm
+            return;
         }
 
-        // Tạo 2 bucket mới
         KBucket bucket0 = new KBucket(newDepth);
         KBucket bucket1 = new KBucket(newDepth);
 
-        // Phân phối lại contacts
         for (Contact contact : oldBucket.getAllContacts()) {
             if (contact.getNodeId().getBit(newDepth - 1) == 0) {
                 bucket0.addContact(contact);
@@ -73,19 +76,16 @@ public class RoutingTable {
             }
         }
 
-        // Thay thế bucket cũ
         buckets.set(index, bucket0);
         buckets.add(bucket1);
     }
 
-    // Tìm bucket index cho nodeId
     private int getBucketIndex(NodeID nodeId) {
         int distance = localNodeId.getDistance(nodeId);
         int bucketIndex = Math.max(0, distance - 1);
         return Math.min(bucketIndex, buckets.size() - 1);
     }
 
-    // Tìm K contacts gần nhất với target
     public List<Contact> findClosestContacts(NodeID target, int count) {
         List<Contact> all = new ArrayList<>(allContacts.values());
         all.sort((a, b) -> {
@@ -93,15 +93,13 @@ public class RoutingTable {
             int distB = b.getNodeId().getDistance(target);
             return Integer.compare(distA, distB);
         });
-        return all.subList(0, Math.min(count, all.size()));
+        return new ArrayList<>(all.subList(0, Math.min(count, all.size())));
     }
 
-    // Lấy contact theo NodeID
     public Contact getContact(NodeID nodeId) {
         return allContacts.get(nodeId);
     }
 
-    // Xóa contact
     public synchronized boolean removeContact(NodeID nodeId) {
         Contact contact = allContacts.remove(nodeId);
         if (contact != null) {
@@ -112,7 +110,6 @@ public class RoutingTable {
         return false;
     }
 
-    // Lấy tất cả contacts
     public List<Contact> getAllContacts() {
         return new ArrayList<>(allContacts.values());
     }
@@ -127,6 +124,40 @@ public class RoutingTable {
 
     public NodeID getLocalNodeId() {
         return localNodeId;
+    }
+
+    public List<KBucket> getStaleBuckets() {
+        List<KBucket> stale = new ArrayList<>();
+        long oneHourAgo = System.currentTimeMillis() - (60 * 60 * 1000);
+        for (KBucket bucket : buckets) {
+            long lastSeen = bucket.getLastSeen();
+            if (lastSeen > 0 && lastSeen < oneHourAgo) {
+                stale.add(bucket);
+            }
+        }
+        return stale;
+    }
+
+    public void save(File file) throws IOException {
+        try (ObjectOutputStream oos = new ObjectOutputStream(new FileOutputStream(file))) {
+            oos.writeObject(localNodeId);
+            oos.writeObject(new ArrayList<>(allContacts.values()));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public void load(File file) throws IOException, ClassNotFoundException {
+        try (ObjectInputStream ois = new ObjectInputStream(new FileInputStream(file))) {
+            NodeID loadedNodeId = (NodeID) ois.readObject();
+            if (!loadedNodeId.equals(localNodeId)) {
+                System.err.println("Warning: Loaded routing table is for different node, ignoring");
+                return;
+            }
+            List<Contact> contacts = (List<Contact>) ois.readObject();
+            for (Contact contact : contacts) {
+                addContact(contact);
+            }
+        }
     }
 
     @Override

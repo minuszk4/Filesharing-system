@@ -1,9 +1,8 @@
 package  controller;
-import core.Contact;
+
 import dht.KademliaNode;
 import dht.RoutingTable;
 import bittorrent.*;
-import file.ChunkStorage;
 import file.FileManager;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
@@ -15,11 +14,10 @@ import org.springframework.web.bind.annotation.*;
 import jakarta.annotation.PostConstruct;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
+import org.springframework.web.client.RestTemplate;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,15 +33,20 @@ public class NodeController {
     private int nodePort;
 
     @Value("${PEER_PORT:0}") // Default: auto-calculate
+    @SuppressWarnings("unused")
     private int peerPort;
 
     @Value("${BOOTSTRAP_NODE:}")
     private String bootstrapNode;
 
+    @Value("${GATEWAY_URL:}")
+    private String gatewayUrl;
+
     private KademliaNode node;
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
     private TorrentManager torrentManager;
     private PieceManager pieceManager;
+    private final RestTemplate restTemplate = new RestTemplate();
 
     @PostConstruct
     public void init() {
@@ -52,7 +55,7 @@ public class NodeController {
             System.out.println("Khởi tạo tại port: "+nodePort);
             node.start();
             FileManager fileManager = new FileManager();
-            PieceManager pieceManager = new PieceManager(fileManager,1024*1024);
+            pieceManager = new PieceManager(fileManager);
             MetadataStore metadataStore = new MetadataStore();
             node.startPeerServer(pieceManager, metadataStore);
             torrentManager = new TorrentManager(pieceManager, node,metadataStore);
@@ -62,11 +65,52 @@ public class NodeController {
                 node.bootstrap(parts[0], Integer.parseInt(parts[1]));
             }
 
+            startGatewayRegistration();
+
             System.out.println("Node started on port " + nodePort +
                     (bootstrapNode.isEmpty() ? " (bootstrap node)" : " (bootstrapped to " + bootstrapNode + ")"));
             startNetworkMonitor();
         } catch (Exception e) {
             throw new RuntimeException(" Failed to start node", e);
+        }
+    }
+
+    private void startGatewayRegistration() {
+        scheduler.scheduleAtFixedRate(() -> {
+            try {
+                if (registerWithGateway()) {
+                    System.out.println("[Node] Registration heartbeat sent successfully");
+                }
+            } catch (Exception e) {
+                System.err.println("[Node] Registration heartbeat error: " + e.getMessage());
+            }
+        }, 0, 15, TimeUnit.SECONDS);
+    }
+
+    private boolean registerWithGateway() {
+        if (gatewayUrl == null || gatewayUrl.isBlank()) {
+            System.out.println("[Node] GATEWAY_URL not set, skipping registration");
+            return false;
+        }
+
+        String nodeHost = node.getLocalAddress() != null ? node.getLocalAddress().getHostAddress() : "localhost";
+
+        Map<String, Object> registration = new HashMap<>();
+        registration.put("nodeId", node.getLocalNodeId().toString());
+        registration.put("ip", nodeHost);
+        registration.put("port", node.getPort());
+        registration.put("httpPort", node.getHttp_port());
+        registration.put("active", true);
+        registration.put("lastSeen", System.currentTimeMillis());
+
+        try {
+            String url = gatewayUrl.replaceAll("/$", "") + "/nodes/node/register";
+            restTemplate.postForObject(url, registration, Map.class);
+            System.out.println("[Node] Registered with gateway: " + url + " as " + nodeHost + ":" + node.getHttp_port());
+            return true;
+        } catch (Exception e) {
+            System.err.println("[Node] Failed to register with gateway: " + e.getMessage());
+            return false;
         }
     }
     private void startNetworkMonitor() {
@@ -95,8 +139,8 @@ public class NodeController {
             if (torrent == null) {
                 return ResponseEntity.status(500).body("Failed to seed file");
             }
-            System.out.println(torrent.getInfoHash());
-            return ResponseEntity.ok(torrent.getInfoHash());
+            System.out.println(torrent.getInfoHashHex());
+            return ResponseEntity.ok(torrent.getInfoHashHex());
         } catch (IOException e) {
             return ResponseEntity.status(500).body("Upload failed: " + e.getMessage());
         }
@@ -145,8 +189,31 @@ public class NodeController {
 
         } catch (Exception e) {
             System.err.println("❌ [Node] Error getting piece " + pieceIndex + ": " + e.getMessage());
-            e.printStackTrace();
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
+    }
+
+    @GetMapping("/has-piece")
+    public ResponseEntity<Map<String, Object>> hasPiece(
+            @RequestParam("hash") String infoHash,
+            @RequestParam("index") int pieceIndex) {
+        try {
+            String pieceKey = infoHash + ":" + pieceIndex;
+            boolean exists = pieceManager.loadPieceData(pieceKey) != null;
+
+            Map<String, Object> response = new HashMap<>();
+            response.put("hash", infoHash);
+            response.put("index", pieceIndex);
+            response.put("exists", exists);
+
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            Map<String, Object> response = new HashMap<>();
+            response.put("hash", infoHash);
+            response.put("index", pieceIndex);
+            response.put("exists", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(response);
         }
     }
 
@@ -231,7 +298,6 @@ public class NodeController {
 
         } catch (Exception e) {
             System.err.println("❌ [Node] Error while finding file: " + e.getMessage());
-            e.printStackTrace();
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(Map.of("error", e.getMessage()));
         }

@@ -1,14 +1,27 @@
 package dht;
 
-import bittorrent.TorrentFile;
-import core.*;
-
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.*;
-import java.util.*;
-import java.util.concurrent.*;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketException;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import bittorrent.TorrentFile;
+import core.Contact;
+import core.NodeID;
 
 public class KademliaRPC {
     private final KademliaNode node;
@@ -230,9 +243,14 @@ public class KademliaRPC {
             System.err.println("❌ [RPC] Unexpected response type for STORE_PIECE");
             return false;
 
+        } catch (java.net.ConnectException e) {
+            // Connection failure is normal during DHT initialization - suppress
+            return false;
+        } catch (java.net.SocketTimeoutException e) {
+            // Timeout is normal for node replication - suppress
+            return false;
         } catch (Exception e) {
-            System.err.println("❌ [RPC] Error sending STORE_PIECE to " + contact.getIp() + ": "+contact.getPort() + e.getMessage());
-            e.printStackTrace();
+            System.err.println("⚠ [RPC] Error replicating piece to " + contact.getIp() + ": " + e.getClass().getSimpleName());
             return false;
         }
     }
@@ -268,8 +286,14 @@ public class KademliaRPC {
             System.err.println("❌ [RPC] Unexpected response type for GET_PIECE");
             return null;
 
+        } catch (java.net.ConnectException e) {
+            // Connection failure - suppress to reduce log noise
+            return null;
+        } catch (java.net.SocketTimeoutException e) {
+            // Timeout - suppress
+            return null;
         } catch (Exception e) {
-            System.err.println("❌ [RPC] Error getting piece from " + contact.getIp() + ": " + e.getMessage());
+            System.out.println("⚠ [RPC] Cannot reach " + contact.getIp() + " for piece retrieval");
             return null;
         }
     }

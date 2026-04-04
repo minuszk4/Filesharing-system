@@ -2,26 +2,33 @@ package util;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 
 public class HashUtil {
 
-    // SHA-1 hash từ byte array
     public static String sha1(byte[] data) {
         return hash(data, "SHA-1");
     }
 
-    // SHA-256 hash từ byte array
+    public static byte[] sha1Bytes(byte[] data) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-1");
+            return digest.digest(data);
+        } catch (NoSuchAlgorithmException e) {
+            throw new RuntimeException("Hashing error", e);
+        }
+    }
+
     public static String sha256(byte[] data) {
         return hash(data, "SHA-256");
     }
 
-    // SHA-1 hash từ file
     public static String sha1(File file) {
         return hashFile(file, "SHA-1");
     }
 
-    // SHA-256 hash từ file
     public static String sha256(File file) {
         return hashFile(file, "SHA-256");
     }
@@ -31,7 +38,7 @@ public class HashUtil {
             MessageDigest digest = MessageDigest.getInstance(algorithm);
             byte[] hashBytes = digest.digest(data);
             return bytesToHex(hashBytes);
-        } catch (Exception e) {
+        } catch (NoSuchAlgorithmException e) {
             throw new RuntimeException("Hashing error", e);
         }
     }
@@ -45,7 +52,7 @@ public class HashUtil {
                 digest.update(buffer, 0, read);
             }
             return bytesToHex(digest.digest());
-        } catch (Exception e) {
+        } catch (IOException | NoSuchAlgorithmException e) {
             throw new RuntimeException("Hashing file error", e);
         }
     }

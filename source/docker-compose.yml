@@ -26,7 +26,6 @@ services:
       - TRACKER_URL=http://tracker:8081
       - NODE_DISCOVERY_URL=http://node1:2206
       - BOOTSTRAP_NODE=node1:8082:8082
-      - NODES=http://node1:8082,http://node2:8083,http://node3:8084,http://node4:8085,http://node5:8086
 
     depends_on:
       # - tracker
@@ -61,6 +60,7 @@ services:
       - HTTP_PORT=8082
       - DATA_PATH=/data/node1
       - BOOTSTRAP_NODE=
+      - GATEWAY_URL=http://gateway:8080
     ports:
       - "2206:2206/udp"
       - "8082:8082"
@@ -87,6 +87,7 @@ services:
       - HTTP_PORT=8083
       - DATA_PATH=/data/node2
       - BOOTSTRAP_NODE=node1:2206
+      - GATEWAY_URL=http://gateway:8080
     ports:
       - "2207:2207/udp"
       - "8083:8083"
@@ -111,6 +112,7 @@ services:
       - HTTP_PORT=8084
       - DATA_PATH=/data/node3
       - BOOTSTRAP_NODE=node1:2206
+      - GATEWAY_URL=http://gateway:8080
     ports:
       - "2208:2208/udp"
       - "8084:8084"
@@ -135,6 +137,7 @@ services:
       - HTTP_PORT=8085
       - DATA_PATH=/data/node4
       - BOOTSTRAP_NODE=node1:2206
+      - GATEWAY_URL=http://gateway:8080
     ports:
       - "2209:2209/udp"
       - "8085:8085"
@@ -159,6 +162,7 @@ services:
       - HTTP_PORT=8086
       - DATA_PATH=/data/node5
       - BOOTSTRAP_NODE=node1:2206
+      - GATEWAY_URL=http://gateway:8080
     ports:
       - "2210:2210/udp"
       - "8086:8086"

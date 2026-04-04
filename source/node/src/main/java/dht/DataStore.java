@@ -2,10 +2,12 @@ package dht;
 
 import core.*;
 
+import java.io.*;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-public class DataStore {
+public class DataStore implements Serializable {
+    private static final long serialVersionUID = 1L;
     private final Map<NodeID, byte[]> store;
     private final Map<NodeID, Long> timestamps;
     private static final long EXPIRATION_TIME = 24 * 60 * 60 * 1000; // 24 hours
@@ -17,19 +19,16 @@ public class DataStore {
 
     // Store value
     public void put(NodeID key, byte[] value) {
-        // System.out.println("Storing value for key: " + key.toString());
         store.put(key, value);
         timestamps.put(key, System.currentTimeMillis());
     }
 
     // Get value
     public byte[] get(NodeID key) {
-        // System.out.println("Retrieving value for key: " + key.toString());
         Long timestamp = timestamps.get(key);
         if (timestamp != null && !isExpired(timestamp)) {
             return store.get(key);
         }
-        // Expired, remove it
         if (timestamp != null && isExpired(timestamp)) {
             remove(key);
         }
@@ -38,7 +37,6 @@ public class DataStore {
 
     // Remove value
     public void remove(NodeID key) {
-        // System.out.println("Removing value for key: " + key.toString());
         store.remove(key);
         timestamps.remove(key);
     }
@@ -67,5 +65,34 @@ public class DataStore {
 
     public int size() {
         return store.size();
+    }
+
+    // Persistence methods
+    public void save(File file) throws IOException {
+        try (ObjectOutputStream oos = new ObjectOutputStream(new FileOutputStream(file))) {
+            oos.writeObject(new DataStoreSnapshot(store, timestamps));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public void load(File file) throws IOException, ClassNotFoundException {
+        try (ObjectInputStream ois = new ObjectInputStream(new FileInputStream(file))) {
+            DataStoreSnapshot snapshot = (DataStoreSnapshot) ois.readObject();
+            store.clear();
+            timestamps.clear();
+            store.putAll(snapshot.store);
+            timestamps.putAll(snapshot.timestamps);
+        }
+    }
+
+    private static class DataStoreSnapshot implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private final Map<NodeID, byte[]> store;
+        private final Map<NodeID, Long> timestamps;
+
+        DataStoreSnapshot(Map<NodeID, byte[]> store, Map<NodeID, Long> timestamps) {
+            this.store = store;
+            this.timestamps = timestamps;
+        }
     }
 }

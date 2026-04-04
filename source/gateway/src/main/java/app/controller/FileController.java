@@ -56,6 +56,11 @@ public class FileController {
     @ResponseBody
     public ResponseEntity<?> findFile(@RequestParam String hash) {
         System.out.println("hash: " + hash);
+        if (hash == null || !hash.matches("^[a-fA-F0-9]{40}$")) {
+            Map<String, Object> response = new HashMap<>();
+            response.put("error", "Invalid hash format. Expected 40 hex characters.");
+            return ResponseEntity.badRequest().body(response);
+        }
         try {
             System.out.println("=== FIND HASH ===");
             FileInfo info = gatewayService.findFileByHash(hash);

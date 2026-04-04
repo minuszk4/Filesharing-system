@@ -19,18 +19,30 @@ public class MetadataStore {
         }));
     }
 
+    private String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
+    }
+
     // Lưu metadata vào bộ nhớ và file
     public void storeMetadata(TorrentFile torrent) {
         synchronized (this) {
-            metadataMap.put(torrent.getInfoHash(), torrent);
+            metadataMap.put(bytesToHex(torrent.getInfoHash()), torrent);
             saveMetadataToFile(torrent);
-            System.out.println("Stored metadata for: " + torrent.getInfoHash());
+            System.out.println("Stored metadata for: " + torrent.getInfoHashHex());
         }
     }
 
     // Lấy metadata từ bộ nhớ
     public TorrentFile getMetadata(String infoHash) {
         return metadataMap.get(infoHash); // ConcurrentHashMap đọc không cần synchronized
+    }
+
+    public boolean hasMetadata(byte[] infoHash) {
+        return metadataMap.containsKey(bytesToHex(infoHash));
     }
 
     public boolean hasMetadata(String infoHash) {
@@ -60,8 +72,8 @@ public class MetadataStore {
         for (File file : files) {
             try (ObjectInputStream ois = new ObjectInputStream(new FileInputStream(file))) {
                 TorrentFile torrent = (TorrentFile) ois.readObject();
-                metadataMap.put(torrent.getInfoHash(), torrent);
-                System.out.println("✓ Loaded metadata: " + torrent.getFileName());
+                metadataMap.put(bytesToHex(torrent.getInfoHash()), torrent);
+                System.out.println("Loaded metadata: " + torrent.getFileName());
             } catch (Exception e) {
                 System.err.println("Failed to load " + file.getName() + ": " + e.getMessage());
             }
@@ -72,7 +84,7 @@ public class MetadataStore {
 
     // Ghi metadata ra file
     private void saveMetadataToFile(TorrentFile torrent) {
-        File file = new File(metadataDir, torrent.getInfoHash() + ".meta");
+        File file = new File(metadataDir, bytesToHex(torrent.getInfoHash()) + ".meta");
         try (ObjectOutputStream oos = new ObjectOutputStream(new FileOutputStream(file))) {
             oos.writeObject(torrent);
         } catch (IOException e) {

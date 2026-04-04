@@ -3,33 +3,50 @@ package dht;
 import bittorrent.TorrentFile;
 import core.*;
 
-import java.io.IOException;
 import java.io.*;
 import java.net.*;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.*;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 public class KademliaServer {
+    private static final Logger logger = Logger.getLogger(KademliaServer.class.getName());
     private final KademliaNode node;
     private final int port;
+    private final int tcpPort;
     private DatagramSocket socket;
     private final ExecutorService executor;
     private volatile boolean running;
-    private final  int httpPort = Integer.parseInt(System.getenv("HTTP_PORT"));
+    private final int httpPort;
     private ServerSocket tcpServer;
 
     public KademliaServer(KademliaNode node, int port) {
         this.node = node;
         this.port = port;
+        this.tcpPort = port + 10000; // TCP uses separate port to avoid conflict with UDP
+        this.httpPort = parseHttpPort();
         this.executor = Executors.newFixedThreadPool(10);
         try {
             socket = new DatagramSocket(port);
         } catch (SocketException e) {
-            e.printStackTrace();
-
+            System.err.println("Failed to create UDP socket: " + e.getMessage());
+            throw new RuntimeException(e);
         }
+    }
+
+    private int parseHttpPort() {
+        String envPort = System.getenv("HTTP_PORT");
+        if (envPort != null && !envPort.isEmpty()) {
+            try {
+                return Integer.parseInt(envPort);
+            } catch (NumberFormatException e) {
+                System.err.println("Invalid HTTP_PORT env var, using default: " + e.getMessage());
+            }
+        }
+        return 8080; // default
     }
     public DatagramSocket getSocket() {
         return socket;
@@ -51,8 +68,8 @@ public class KademliaServer {
 
                         executor.submit(() -> handleMessage(packet));
 
-                    } catch (Exception e) {
-                        if (running) System.err.println("Error receiving packet: " + e.getMessage());
+                    } catch (IOException e) {
+                        if (running) logger.log(Level.WARNING, () -> "Error receiving packet: " + e.getMessage());
                     }
                 }
             });
@@ -153,9 +170,8 @@ public class KademliaServer {
                 sendMessage(response, packet.getAddress(), packet.getPort());
             }
 
-        } catch (Exception e) {
-            System.err.println("Error handling message: " + e.getMessage());
-            e.printStackTrace();
+        } catch (IOException | ClassNotFoundException e) {
+            logger.log(Level.WARNING, "Error handling message: " + e.getMessage(), e);
         }
     }
 
@@ -179,8 +195,8 @@ public class KademliaServer {
             byte[] data = message.toBytes();
             DatagramPacket packet = new DatagramPacket(data, data.length, address, port);
             socket.send(packet);
-        } catch (Exception e) {
-            System.err.println("Error sending message: " + e.getMessage());
+        } catch (IOException e) {
+            logger.log(Level.WARNING, "Error sending message: " + e.getMessage(), e);
         }
     }
 
@@ -216,9 +232,8 @@ public class KademliaServer {
                 // Update routing table
                 node.getRoutingTable().addContact(sender);
 
-            } catch (Exception e) {
-                System.err.println("❌ [Server] Failed to store piece: " + e.getMessage());
-                e.printStackTrace();
+            } catch (IOException e) {
+                logger.log(Level.WARNING, "Failed to store piece: " + e.getMessage(), e);
 
                 // Send failure response
                 try {
@@ -228,8 +243,8 @@ public class KademliaServer {
                             false
                     );
                     sendResponse(response, sender);
-                } catch (Exception ex) {
-                    System.err.println("Failed to send error response: " + ex.getMessage());
+                } catch (IOException ex) {
+                    logger.log(Level.WARNING, () -> "Failed to send error response: " + ex.getMessage());
                 }
             }
         }
@@ -284,9 +299,8 @@ public class KademliaServer {
             // Update routing table
             node.getRoutingTable().addContact(sender);
 
-        } catch (Exception e) {
-            System.err.println("❌ [Server] Error handling GET_PIECE: " + e.getMessage());
-            e.printStackTrace();
+        } catch (IOException e) {
+            logger.log(Level.WARNING, "Error handling GET_PIECE: " + e.getMessage(), e);
 
             // Send error response (small, UDP is fine)
             try {
@@ -297,8 +311,8 @@ public class KademliaServer {
                         null
                 );
                 sendResponse(response, sender);
-            } catch (Exception ex) {
-                System.err.println("Failed to send error response: " + ex.getMessage());
+            } catch (IOException ex) {
+                logger.log(Level.WARNING, () -> "Failed to send error response: " + ex.getMessage());
             }
         }
     }
@@ -311,13 +325,13 @@ public class KademliaServer {
             TorrentFile metadata = message.getMetadata();
 
             System.out.println("[Server] Received STORE_METADATA from " + sender.getIp() +
-                    " for file: " + metadata.getInfoHash());
+                    " for file: " + Arrays.toString(metadata.getInfoHash()));
 
             // Store metadata locally
             //
             node.getMetadataStore().storeMetadata(metadata);
 
-            System.out.println("✅ [Server] Stored metadata: " + metadata.getInfoHash());
+            System.out.println("✅ [Server] Stored metadata: " + Arrays.toString(metadata.getInfoHash()));
 
             // Send success response
             StoreMetadataResponseMessage response = new StoreMetadataResponseMessage(
@@ -331,9 +345,8 @@ public class KademliaServer {
             // Update routing table
             node.getRoutingTable().addContact(sender);
 
-        } catch (Exception e) {
-            System.err.println("❌ [Server] Failed to store metadata: " + e.getMessage());
-            e.printStackTrace();
+        } catch (IOException e) {
+            logger.log(Level.WARNING, "Failed to store metadata: " + e.getMessage(), e);
 
             // Send failure response
             try {
@@ -343,8 +356,8 @@ public class KademliaServer {
                         false
                 );
                 sendResponse(response, sender);
-            } catch (Exception ex) {
-                System.err.println("Failed to send error response: " + ex.getMessage());
+            } catch (IOException ex) {
+                logger.log(Level.WARNING, () -> "Failed to send error response: " + ex.getMessage());
             }
         }
     }
@@ -386,12 +399,12 @@ public class KademliaServer {
         Socket tcp = null;
         try {
             String addr = recipient.getIp();
-            int tcpPort = recipient.getPort(); // port TCP của peer (bên kia lắng nghe ở đây)
-            System.out.println("📡 [Server->TCP] Connecting to " + addr + ":" + tcpPort + " to send response " + response.getType());
+            int peerTcpPort = recipient.getPort(); // port TCP của peer (bên kia lắng nghe ở đây)
+            System.out.println("📡 [Server->TCP] Connecting to " + addr + ":" + peerTcpPort + " to send response " + response.getType());
 
             tcp = new Socket();
             int connectTimeout = 10000; // ms
-            tcp.connect(new InetSocketAddress(addr, tcpPort), connectTimeout);
+            tcp.connect(new InetSocketAddress(addr, peerTcpPort), connectTimeout);
             tcp.setSoTimeout(10000);
 
             // Gửi bytes
@@ -418,7 +431,7 @@ public class KademliaServer {
                         // Nếu reply là 1 response matching, forward cho RPC handler
                         node.getRPC().handleResponse(maybe);
                         System.out.println("⬅️ [Server->TCP] Received reply type " + maybe.getType() + " from " + recipient.getIp());
-                    } catch (Exception ex) {
+                    } catch (IOException | ClassNotFoundException ex) {
                         System.out.println("⚠ [Server->TCP] Received non-message or failed to parse reply: " + ex.getMessage());
                     }
                 }
@@ -442,10 +455,10 @@ public class KademliaServer {
 
     private void startTCPListener() {
         try {
-            tcpServer = new ServerSocket(port);
-            tcpServer.setReuseAddress(true); 
+            tcpServer = new ServerSocket(tcpPort);
+            tcpServer.setReuseAddress(true);
 
-            System.out.println("🟢 Kademlia TCP server listening on port " + port);
+            System.out.println("Kademlia TCP server listening on port " + tcpPort);
 
             while (running) {
                 Socket clientSocket = tcpServer.accept();
@@ -456,7 +469,6 @@ public class KademliaServer {
         } catch (IOException e) {
             if (running) {
                 System.err.println("❌ TCP listener error: " + e.getMessage());
-                e.printStackTrace();
             }
         } finally {
             if (tcpServer != null && !tcpServer.isClosed()) {
@@ -485,7 +497,7 @@ public class KademliaServer {
                     message.getSenderId(),
                     socket.getInetAddress(),
                     port, // không cần UDP port ở đây
-                    (message instanceof HttpAware h) ? port : 0
+                    (message instanceof HttpAware) ? port : 0
             );
 
             node.getRoutingTable().addContact(sender);
@@ -496,9 +508,8 @@ public class KademliaServer {
                 socket.shutdownOutput();
             }
 
-        } catch (Exception e) {
-            System.err.println("❌ [TCP] Error handling connection: " + e.getMessage());
-            e.printStackTrace();
+        } catch (IOException | ClassNotFoundException e) {
+            logger.log(Level.WARNING, "[TCP] Error handling connection: " + e.getMessage(), e);
         }
     }
     private Message processTCPMessage(Message message, Contact sender) throws IOException {

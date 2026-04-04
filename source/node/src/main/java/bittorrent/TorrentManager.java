@@ -4,20 +4,22 @@ import core.Contact;
 import dht.KademliaNode;
 import util.HashUtil;
 
-import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class TorrentManager {
     private final PieceManager pieceManager;
     private final KademliaNode dhtNode;
     private final ExecutorService executor = Executors.newFixedThreadPool(50);
-    private final Map<String, List<PeerConnection>> peerMap = new ConcurrentHashMap<>();
     private final MetadataStore metadataStore;
+    public static final int PIECE_TIMEOUT_MS = 60000; // 60 seconds per piece
+
     public TorrentManager(PieceManager pieceManager, KademliaNode dhtNode, MetadataStore metadataStore) {
         this.pieceManager = pieceManager;
         this.dhtNode = dhtNode;
@@ -34,12 +36,14 @@ public class TorrentManager {
 
             System.out.println("[seedFile] File split into " + pieces.size() + " pieces");
 
-            // 2. Generate piece hashes
-            for (byte[] pieceData : pieces) {
-                torrent.addPieceHash(pieceData);
+            // 2. Generate piece hashes (SHA-1 of each piece data)
+            for (int i = 0; i < pieces.size(); i++) {
+                byte[] pieceData = pieces.get(i);
+                byte[] pieceHash = HashUtil.sha1Bytes(pieceData); // Compute SHA-1 hash
+                torrent.addPieceHash(i, pieceHash);
             }
             torrent.generateInfoHash();
-            String infoHash = torrent.getInfoHash();
+            String infoHash = torrent.getInfoHashHex();
 
             System.out.println("[seedFile] Generated infoHash: " + infoHash);
 
@@ -57,9 +61,8 @@ public class TorrentManager {
             System.out.println("[seedFile] Finished seeding file: " + file.getName());
             return torrent;
 
-        } catch (Exception e) {
+        } catch (IOException e) {
             System.err.println("[seedFile] Error: " + e.getMessage());
-            e.printStackTrace();
             return null;
         }
     }
@@ -84,25 +87,12 @@ public class TorrentManager {
             });
         }
     }
-    // Hàm tiện ích để log byte[] dưới dạng hex
-    private String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b));
-        }
-        return sb.toString();
-    }
 
 
     // ================== FIND PEERS ==================
     public void findPeers(String infoHash) {
         List<Contact> contacts = dhtNode.findPeers(infoHash);
-        List<PeerConnection> peers = new ArrayList<>();
-        for (Contact c : contacts) {
-            peers.add(new PeerConnection(c.getIp(), c.getPort(),metadataStore));
-        }
-        peerMap.put(infoHash, peers);
-        System.out.println("Found " + peers.size() + " peers for infoHash: " + infoHash);
+        System.out.println("Found " + contacts.size() + " peers for infoHash: " + infoHash);
     }
     // Fetch metadata
     public TorrentFile fetchMetadata(String infoHash) {
@@ -138,106 +128,168 @@ public class TorrentManager {
         int totalPieces = torrent.getPieces().size();
         System.out.println("[TorrentManager] Total pieces: " + totalPieces);
 
-        // 2. Download pieces song song
-        ConcurrentHashMap<Integer, byte[]> downloadedPieces = new ConcurrentHashMap<>();
-        CountDownLatch latch = new CountDownLatch(totalPieces);
+        // 2. Event-driven architecture: Lock + Condition (không polling)
+        ReentrantLock lock = new ReentrantLock();
+        Condition pieceAvailable = lock.newCondition();
+        ConcurrentHashMap<Integer, byte[]> buffer = new ConcurrentHashMap<>();
+        AtomicInteger nextToWrite = new AtomicInteger(0);
         AtomicInteger downloadedCount = new AtomicInteger(0);
         AtomicInteger failedCount = new AtomicInteger(0);
+        AtomicInteger inFlightCount = new AtomicInteger(totalPieces);
 
+        // Retry + Backpressure config
+        int maxRetries = 3;
+        int retryDelayMs = 500;
+        int maxBufferSize = 50; // Backpressure: giới hạn buffer
+
+        System.out.println("[TorrentManager] Streaming pieces to client...");
+
+        // 3. Producer: Download tasks với retry + backpressure signal
         for (int i = 0; i < totalPieces; i++) {
             final int pieceIndex = i;
             executor.submit(() -> {
+                byte[] piece = null;
+                Exception lastError = null;
+
                 try {
-                    String pieceKey = infoHash + ":" + pieceIndex;
+                    for (int retry = 0; retry < maxRetries; retry++) {
+                        try {
+                            String pieceKey = infoHash + ":" + pieceIndex;
+                            piece = dhtNode.retrievePiece(pieceKey);
 
-                    // Lấy piece từ DHT
-                    byte[] piece = dhtNode.retrievePiece(pieceKey);
+                            if (piece != null) {
+                                String actualHash = HashUtil.sha1(piece);
+                                String expectedHash = torrent.getPieces().get(pieceIndex);
 
-                    if (piece != null) {
-                        // Verify hash
-                        String actualHash = HashUtil.sha1(piece);
-                        String expectedHash = torrent.getPieces().get(pieceIndex);
-
-                        if (actualHash.equals(expectedHash)) {
-                            downloadedPieces.put(pieceIndex, piece);
-                            int count = downloadedCount.incrementAndGet();
-                            System.out.println("✅ Downloaded piece " + pieceIndex
-                                    + " (" + count + "/" + totalPieces + ") - " + piece.length + " bytes");
-                        } else {
-                            System.err.println("❌ Hash mismatch for piece " + pieceIndex);
-                            failedCount.incrementAndGet();
+                                if (actualHash.equals(expectedHash)) {
+                                    break; // Success
+                                } else {
+                                    System.err.println("❌ Hash mismatch for piece " + pieceIndex + " (retry " + (retry + 1) + ")");
+                                    piece = null;
+                                }
+                            }
+                        } catch (Exception e) {
+                            lastError = e;
+                            System.err.println("⚠️ Retry " + (retry + 1) + "/" + maxRetries + " for piece " + pieceIndex + ": " + e.getMessage());
                         }
-                    } else {
-                        System.err.println("❌ Failed to download piece " + pieceIndex);
-                        failedCount.incrementAndGet();
+
+                        if (piece == null && retry < maxRetries - 1) {
+                            try {
+                                Thread.sleep(retryDelayMs * (retry + 1)); // Exponential backoff
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
                     }
 
-                } catch (Exception e) {
-                    System.err.println("❌ Error downloading piece " + pieceIndex + ": " + e.getMessage());
-                    failedCount.incrementAndGet();
+                    if (piece != null) {
+                        // Backpressure: chờ buffer có space
+                        while (buffer.size() >= maxBufferSize) {
+                            try {
+                                Thread.sleep(5);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+
+                        // Signal producer: thêm vào buffer + notify consumer
+                        lock.lock();
+                        try {
+                            buffer.put(pieceIndex, piece);
+                            pieceAvailable.signalAll();
+                        } finally {
+                            lock.unlock();
+                        }
+
+                        int count = downloadedCount.incrementAndGet();
+                        System.out.println("✅ Downloaded piece " + pieceIndex
+                                + " (" + count + "/" + totalPieces + ") - " + piece.length + " bytes");
+                    } else {
+                        System.err.println("❌ Failed to download piece " + pieceIndex + " after " + maxRetries + " retries");
+                        if (lastError != null) {
+                            lastError.printStackTrace();
+                        }
+                        failedCount.incrementAndGet();
+                    }
                 } finally {
-                    latch.countDown();
+                    inFlightCount.decrementAndGet();
                 }
             });
         }
 
-        System.out.println("[TorrentManager] Streaming pieces to client...");
-
-        // ✅ GHI TRỰC TIẾP VÀO outputStream (KHÔNG DÙNG BUFFER)
+        // 4. Consumer: Event-driven streaming - sử dụng Condition thay vì polling
         long totalBytesWritten = 0;
+        long startTime = System.currentTimeMillis();
 
-        try {
-            for (int i = 0; i < totalPieces; i++) {
-                // Đợi piece i
-                byte[] piece = null;
-                int attempts = 0;
-                while (piece == null && attempts < 600) { // Tăng timeout lên 60s
-                    piece = downloadedPieces.get(i);
-                    if (piece == null) {
-                        Thread.sleep(100);
-                        attempts++;
+        while (nextToWrite.get() < totalPieces) {
+            int idx = nextToWrite.get();
+
+            lock.lock();
+            try {
+                // Timeout cho từng piece (không phải global)
+                long elapsed = System.currentTimeMillis() - startTime;
+                long pieceTimeout = PIECE_TIMEOUT_MS + (idx * 100L); // Tăng timeout theo index
+
+                if (elapsed > pieceTimeout && !buffer.containsKey(idx)) {
+                    // Kiểm tra xem có phải failed hay đang đợi
+                    if (failedCount.get() > 0 || inFlightCount.get() == 0) {
+                        throw new RuntimeException("Timeout waiting for piece " + idx + " after " + (elapsed / 1000) + "s");
                     }
                 }
 
-                if (piece == null) {
-                    throw new RuntimeException("Timeout waiting for piece " + i + " after 60s");
+                // Nếu piece chưa có, await với timeout
+                if (!buffer.containsKey(idx)) {
+                    // Check lại lần cuối trước khi await
+                    if (inFlightCount.get() == 0 && !buffer.containsKey(idx)) {
+                        // Không còn piece nào đang download, piece này đã fail
+                        throw new RuntimeException("Piece " + idx + " will never arrive (download failed or timed out)");
+                    }
+
+                    boolean signaled = pieceAvailable.await(100, TimeUnit.MILLISECONDS);
+                    if (!signaled && !buffer.containsKey(idx)) {
+                        // Timeout nhỏ, continue để check lại
+                        continue;
+                    }
                 }
 
-                outputStream.write(piece);
-                outputStream.flush(); // Flush ngay sau mỗi piece
+                // Lấy piece từ buffer
+                byte[] piece = buffer.remove(idx);
+                if (piece != null) {
+                    outputStream.write(piece);
+                    outputStream.flush();
+                    totalBytesWritten += piece.length;
+                    System.out.println("📤 Streamed piece " + idx + "/" + totalPieces
+                            + " (" + piece.length + " bytes) - Total: " + totalBytesWritten + " bytes");
+                    nextToWrite.incrementAndGet();
+                }
 
-                totalBytesWritten += piece.length;
-                System.out.println("📤 Streamed piece " + i + "/" + totalPieces
-                        + " (" + piece.length + " bytes) - Total: " + totalBytesWritten + " bytes");
+            } catch (InterruptedException e) {
+                // Handle interrupted gracefully - client disconnected or timeout
+                System.out.println("⚠️ [TorrentManager] Stream interrupted at piece " + idx);
+                Thread.currentThread().interrupt();
+                break; // Exit streaming loop gracefully
+            } finally {
+                lock.unlock();
             }
+        }
 
-            outputStream.flush();
+        outputStream.flush();
 
-            boolean completed = latch.await(30, TimeUnit.SECONDS);
+        // 5. Verify completion
+        System.out.println("✅ [TorrentManager] Streaming completed");
+        System.out.println("   Total bytes written: " + totalBytesWritten);
+        System.out.println("   Expected file size: " + torrent.getFileSize());
+        System.out.println("   Downloaded pieces: " + downloadedCount.get() + "/" + totalPieces);
+        System.out.println("   Failed pieces: " + failedCount.get());
 
-            if (!completed) {
-                System.err.println("⚠️ Warning: Not all download tasks completed");
-            }
+        if (totalBytesWritten != torrent.getFileSize()) {
+            System.err.println("⚠️ WARNING: File size mismatch!");
+        }
 
-            System.out.println("✅ [TorrentManager] Streaming completed");
-            System.out.println("   Total bytes written: " + totalBytesWritten);
-            System.out.println("   Expected file size: " + torrent.getFileSize());
-            System.out.println("   Downloaded pieces: " + downloadedCount.get() + "/" + totalPieces);
-            System.out.println("   Failed pieces: " + failedCount.get());
-
-            if (totalBytesWritten != torrent.getFileSize()) {
-                System.err.println("⚠️ WARNING: File size mismatch!");
-            }
-
-            if (failedCount.get() > 0) {
-                throw new RuntimeException("Download completed with " + failedCount.get() + " failed pieces");
-            }
-
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("Streaming interrupted", e);
+        if (failedCount.get() > 0) {
+            throw new RuntimeException("Download completed with " + failedCount.get() + " failed pieces");
         }
     }
-
-
 }

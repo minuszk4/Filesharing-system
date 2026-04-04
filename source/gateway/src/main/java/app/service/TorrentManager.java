@@ -19,6 +19,6 @@ public class TorrentManager {
         File out = new File("./data/shared/torrents/" + infoHash + ".torrent");
         out.getParentFile().mkdirs();
         FileUtils.writeStringToFile(out, "torrent-metadata-for:" + filePath.getFileName(), "UTF-8");
-        return new TorrentInfo(infoHash, out.getAbsolutePath());
+        return new TorrentInfo(filePath.getFileName().toString(), out.getAbsolutePath(), infoHash);
     }
 }

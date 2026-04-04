@@ -17,7 +17,14 @@ function App() {
   const [infoHash, setInfoHash] = useState("");
   const [foundFile, setFoundFile] = useState(null);
 
-  const API_BASE = process.env.REACT_APP_API_URL || "http://localhost:8080";
+  const defaultApiBase = (() => {
+    const host = window.location.hostname === "localhost"
+      ? "127.0.0.1"
+      : window.location.hostname;
+    return `${window.location.protocol}//${host}:8080`;
+  })();
+
+  const API_BASE = process.env.REACT_APP_API_URL || defaultApiBase;
 
   // Upload
   const handleFileChange = (e) => {

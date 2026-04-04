@@ -1,37 +1,38 @@
 package dht;
 import core.*;
 
-
+import java.io.Serializable;
 import java.util.*;
 import java.util.concurrent.ConcurrentLinkedDeque;
 
-public class KBucket {
-    public static final int K = 20; // Số lượng contact tối đa trong 1 bucket
-    private final int depth; // Độ sâu của bucket trong routing table
-    private final Deque<Contact> contacts; // LRU cache
-    private final Deque<Contact> replacementCache; // Cache thay thế
+public class KBucket implements Serializable {
+    private static final long serialVersionUID = 1L;
+    public static final int K = 20;
+    private final int depth;
+    private final Deque<Contact> contacts;
+    private final Deque<Contact> replacementCache;
+    private volatile long lastSeen;
 
     public KBucket(int depth) {
         this.depth = depth;
         this.contacts = new ConcurrentLinkedDeque<>();
         this.replacementCache = new ConcurrentLinkedDeque<>();
+        this.lastSeen = System.currentTimeMillis();
     }
 
-    // Thêm contact vào bucket
     public synchronized boolean addContact(Contact contact) {
-        // Nếu contact đã tồn tại, đưa lên đầu (recently seen)
         if (contacts.remove(contact)) {
             contacts.addFirst(contact);
+            lastSeen = System.currentTimeMillis();
             return true;
         }
 
-        // Nếu bucket chưa đầy, thêm vào
         if (contacts.size() < K) {
             contacts.addFirst(contact);
+            lastSeen = System.currentTimeMillis();
             return true;
         }
 
-        // Bucket đầy, thêm vào replacement cache
         replacementCache.addFirst(contact);
         if (replacementCache.size() > K) {
             replacementCache.removeLast();
@@ -39,17 +40,15 @@ public class KBucket {
         return false;
     }
 
-    // Xóa contact
     public synchronized boolean removeContact(Contact contact) {
         boolean removed = contacts.remove(contact);
         if (removed && !replacementCache.isEmpty()) {
-            // Thay thế bằng contact từ replacement cache
             contacts.addLast(replacementCache.removeFirst());
+            lastSeen = System.currentTimeMillis();
         }
         return removed;
     }
 
-    // Lấy contact gần nhất với target
     public synchronized List<Contact> getClosestContacts(NodeID target, int count) {
         List<Contact> all = new ArrayList<>(contacts);
         all.sort((a, b) -> {
@@ -60,17 +59,14 @@ public class KBucket {
         return all.subList(0, Math.min(count, all.size()));
     }
 
-    // Lấy tất cả contacts
     public synchronized List<Contact> getAllContacts() {
         return new ArrayList<>(contacts);
     }
 
-    // Kiểm tra bucket có đầy không
     public synchronized boolean isFull() {
         return contacts.size() >= K;
     }
 
-    // Lấy contact lâu nhất không hoạt động
     public synchronized Contact getLeastRecentlySeenContact() {
         return contacts.isEmpty() ? null : contacts.getLast();
     }
@@ -81,6 +77,16 @@ public class KBucket {
 
     public synchronized int size() {
         return contacts.size();
+    }
+
+    public long getLastSeen() {
+        return lastSeen;
+    }
+
+    public NodeID getRandomNodeInBucket() {
+        List<Contact> all = new ArrayList<>(contacts);
+        if (all.isEmpty()) return null;
+        return all.get(new Random().nextInt(all.size())).getNodeId();
     }
 
     @Override
